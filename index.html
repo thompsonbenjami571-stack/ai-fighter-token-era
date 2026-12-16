@@ -2329,27 +2329,35 @@
     }
 
     let _bgPreloadStarted = false;
-    function scheduleBackgroundPreload(priorityIds = []) {
+    let _standsReady = false;
+    function scheduleBackgroundPreload(priorityIds = [], onDoubaoSpriteReady = null) {
       if (_bgPreloadStarted) return;
       _bgPreloadStarted = true;
       const ordered = [...new Set([...priorityIds, ...ALL_CHAR_IDS])];
-      const queue = [];
-      // Stage 1: stands first so select-screen switching is instant
-      ordered.forEach((cid) => queue.push(() => ensureStandImage(cid)));
-      // Stage 2: super cutins, astral victory CGs, and finisher frames
-      ordered.forEach((cid) => queue.push(() => ensureCharCinematicAssets(cid)));
 
-      let idx = 0;
-      const CONCURRENCY = 3;
-      const runWorker = async () => {
-        while (idx < queue.length) {
-          const job = queue[idx++];
-          try { await job(); } catch (_) {}
-        }
+      const runQueue = async (jobs, concurrency = 4) => {
+        let idx = 0;
+        const worker = async () => {
+          while (idx < jobs.length) {
+            const job = jobs[idx++];
+            try { await job(); } catch (_) {}
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, worker));
       };
-      setTimeout(() => {
-        for (let w = 0; w < CONCURRENCY; w++) runWorker();
-      }, 150);
+
+      (async () => {
+        // Wave 1: Preload ALL 9 standees FIRST so switching to any fighter is instant
+        await runQueue(ordered.map((cid) => () => ensureStandImage(cid)), 4);
+        _standsReady = true;
+        // Wave 2: Preload combat sprite strips (prioritize selected fighters + doubao)
+        await runQueue(ordered.map((cid) => async () => {
+          await ensureCharSprite(cid);
+          if (cid === 'doubao' && onDoubaoSpriteReady) onDoubaoSpriteReady();
+        }), 3);
+        // Wave 3: Preload super cutins, astral victory CGs, and finisher frames
+        await runQueue(ordered.map((cid) => () => ensureCharCinematicAssets(cid)), 2);
+      })();
     }
 
     const STORAGE_KEY = 'ai_fighter_token_era_prefs_v1';
@@ -2381,15 +2389,15 @@
     // VICTORY_IMAGES and VICTORY_STAND_IMAGES are preloaded via ensureCharCinematicAssets() & scheduleBackgroundPreload()
 
     const EMBEDDED_STAND_URLS = {
-      gpt:      "assets/stands/gpt.webp?v=3",
-      gemini:   "assets/stands/gemini.webp?v=3",
-      claude:   "assets/stands/claude.webp?v=3",
-      deepseek: "assets/stands/deepseek.webp?v=3",
-      grok:     "assets/stands/grok.webp?v=3",
-      kimi:     "assets/stands/kimi.webp?v=3",
-      glm:      "assets/stands/glm.webp?v=3",
-      qwen:     "assets/stands/qwen.webp?v=3",
-      doubao:   "assets/stands/doubao.webp?v=3"
+      gpt:      "assets/stands/gpt.webp?v=4",
+      gemini:   "assets/stands/gemini.webp?v=4",
+      claude:   "assets/stands/claude.webp?v=4",
+      deepseek: "assets/stands/deepseek.webp?v=4",
+      grok:     "assets/stands/grok.webp?v=4",
+      kimi:     "assets/stands/kimi.webp?v=4",
+      glm:      "assets/stands/glm.webp?v=4",
+      qwen:     "assets/stands/qwen.webp?v=4",
+      doubao:   "assets/stands/doubao.webp?v=4"
     };
 
     const EMBEDDED_FINISHER_URLS = {
@@ -2991,20 +2999,36 @@
       return frames;
     }
 
+    async function ensureCharPortrait(cid) {
+      const cfg = EMBEDDED_SPRITE_URLS[cid];
+      if (!cfg) return;
+      if (SPRITE_BANK[cid].portrait) return;
+      try {
+        SPRITE_BANK[cid].portrait = await loadImg(cfg.portrait);
+      } catch (_) {}
+    }
+
+    async function ensureCharSprite(cid) {
+      const cfg = EMBEDDED_SPRITE_URLS[cid];
+      if (!cfg) return;
+      if (SPRITE_BANK[cid].loaded && SPRITE_BANK[cid].frames.length > 0) return;
+      try {
+        const stripImg = await loadImg(cfg.strip);
+        SPRITE_BANK[cid].frames = sliceStripToFrames(stripImg, cfg.frames || 4);
+        SPRITE_BANK[cid].loaded = true;
+      } catch (_) {
+        SPRITE_BANK[cid].loaded = false;
+      }
+    }
+
+    async function loadEmbeddedPortraits(onDone) {
+      await Promise.all(ALL_CHAR_IDS.map((cid) => ensureCharPortrait(cid)));
+      if (onDone) onDone();
+    }
+
     async function loadEmbeddedSprites(onDone) {
       await Promise.all(ALL_CHAR_IDS.map(async (cid) => {
-        try {
-          const cfg = EMBEDDED_SPRITE_URLS[cid];
-          const [stripImg, portImg] = await Promise.all([
-            loadImg(cfg.strip),
-            loadImg(cfg.portrait)
-          ]);
-          SPRITE_BANK[cid].frames = sliceStripToFrames(stripImg, cfg.frames || 4);
-          SPRITE_BANK[cid].portrait = portImg;
-          SPRITE_BANK[cid].loaded = true;
-        } catch (e) {
-          SPRITE_BANK[cid].loaded = false;
-        }
+        await Promise.all([ensureCharPortrait(cid), ensureCharSprite(cid)]);
       }));
       if (onDone) onDone();
     }
@@ -4790,12 +4814,15 @@
 
         this.bindInputs();
         this.initUI();
-        ensureCharCinematicAssets(this.p1Choice);
-        ensureCharCinematicAssets(this.cpuChoice);
-        loadEmbeddedSprites(() => {
+        // Start loading default P1/CPU standees + all 9 tiny portraits immediately at 0ms
+        ensureStandImage(this.p1Choice);
+        ensureStandImage(this.cpuChoice);
+        loadEmbeddedPortraits(() => {
           this.renderRosterUI();
-          this.renderDoubaoPreview();
-          scheduleBackgroundPreload([this.p1Choice, this.cpuChoice, 'doubao']);
+          scheduleBackgroundPreload(
+            [this.p1Choice, this.cpuChoice, 'doubao'],
+            () => this.renderDoubaoPreview()
+          );
         });
       }
 
@@ -5251,7 +5278,8 @@
             imgEl.src = cached.src;
             imgEl.style.opacity = '1';
           } else {
-            imgEl.style.opacity = '0.35';
+            imgEl.removeAttribute('src');
+            imgEl.style.opacity = '0';
             ensureStandImage(cid).then((loaded) => {
               if (imgEl.dataset.targetCid !== cid) return;
               if (loaded) {
@@ -5263,7 +5291,7 @@
               }
             });
           }
-          ensureCharCinematicAssets(cid);
+          if (_standsReady) ensureCharCinematicAssets(cid);
         };
         applyStandImg(p1Img, this.p1Choice);
         applyStandImg(p2Img, p2Id);
@@ -5309,10 +5337,13 @@
           `;
           const av = card.querySelector('canvas').getContext('2d');
           av.imageSmoothingEnabled = !info.isPixel;
-          if (bank.loaded && bank.portrait) av.drawImage(bank.portrait, 0, 0, 64, 64);
+          if (bank.portrait) av.drawImage(bank.portrait, 0, 0, 64, 64);
           else drawFallbackAvatar(av, cid, 0, 0, 64);
 
-          card.addEventListener('mouseenter', () => { this.updateFighterDetail(cid); });
+          card.addEventListener('mouseenter', () => {
+            this.updateFighterDetail(cid);
+            ensureStandImage(cid);
+          });
           card.addEventListener('mouseleave', () => { this.updateFighterDetail(this.p1Choice); });
           card.addEventListener('click', () => {
             sfx.uiClick();
@@ -5342,7 +5373,7 @@
           `;
           const cav = ccard.querySelector('canvas').getContext('2d');
           cav.imageSmoothingEnabled = !info.isPixel;
-          if (bank.loaded && bank.portrait) cav.drawImage(bank.portrait, 0, 0, 48, 48);
+          if (bank.portrait) cav.drawImage(bank.portrait, 0, 0, 48, 48);
           else drawFallbackAvatar(cav, cid, 0, 0, 48);
           ccard.addEventListener('click', () => { sfx.uiClick(); this.cpuChoice = cid; this.renderRosterUI(); });
           cpuWrap.appendChild(ccard);
@@ -5692,11 +5723,16 @@
           this.p2TeamIdx = 0;
           this.p1 = new Fighter(1, this.p1Team[0], 265, 1, false);
           this.p2 = new Fighter(2, this.p2Team[0], STAGE_W - 265, -1, true);
-          [...this.p1Team, ...this.p2Team].forEach((cid) => ensureCharCinematicAssets(cid));
+          [...this.p1Team, ...this.p2Team].forEach((cid) => {
+            ensureCharSprite(cid);
+            ensureCharCinematicAssets(cid);
+          });
         } else {
           const p2Char = this.mode === 'training' ? 'doubao' : this.cpuChoice;
           this.p1 = new Fighter(1, this.p1Choice, 265, 1, false, false);
           this.p2 = new Fighter(2, p2Char, STAGE_W - 265, -1, true, this.mode === 'training');
+          ensureCharSprite(this.p1Choice);
+          ensureCharSprite(p2Char);
           ensureCharCinematicAssets(this.p1Choice);
           ensureCharCinematicAssets(p2Char);
         }
@@ -9309,7 +9345,7 @@
         // P1 Portrait
         ctx.fillStyle = '#0b1124'; ctx.fillRect(18, 16, 56, 56);
         ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-        if (SPRITE_BANK[this.p1.charId].loaded) ctx.drawImage(SPRITE_BANK[this.p1.charId].portrait, 20, 18, 52, 52);
+        if (SPRITE_BANK[this.p1.charId].portrait) ctx.drawImage(SPRITE_BANK[this.p1.charId].portrait, 20, 18, 52, 52);
         else drawFallbackAvatar(ctx, this.p1.charId, 20, 18, 52);
         ctx.strokeStyle = '#38f2ff'; ctx.lineWidth = 2.5; ctx.strokeRect(18, 16, 56, 56);
 
@@ -9319,7 +9355,7 @@
         ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
         ctx.translate(STAGE_W - 72 + 52, 18);
         ctx.scale(-1, 1);
-        if (SPRITE_BANK[this.p2.charId].loaded) ctx.drawImage(SPRITE_BANK[this.p2.charId].portrait, 0, 0, 52, 52);
+        if (SPRITE_BANK[this.p2.charId].portrait) ctx.drawImage(SPRITE_BANK[this.p2.charId].portrait, 0, 0, 52, 52);
         else drawFallbackAvatar(ctx, this.p2.charId, 0, 0, 52);
         ctx.restore();
         ctx.strokeStyle = this.p2.isDoubao ? '#facc15' : '#ff3e9d'; ctx.lineWidth = 2.5; ctx.strokeRect(STAGE_W - 74, 16, 56, 56);
@@ -9453,7 +9489,7 @@
             ctx.save();
             if (i < this.p1TeamIdx) ctx.globalAlpha = 0.35;
             ctx.fillStyle = '#090d1c'; ctx.fillRect(px1, barY + 52, 24, 24);
-            if (p1c && SPRITE_BANK[p1c].loaded) ctx.drawImage(SPRITE_BANK[p1c].portrait, px1 + 1, barY + 53, 22, 22);
+            if (p1c && SPRITE_BANK[p1c].portrait) ctx.drawImage(SPRITE_BANK[p1c].portrait, px1 + 1, barY + 53, 22, 22);
             ctx.strokeStyle = i === this.p1TeamIdx ? '#38f2ff' : (i < this.p1TeamIdx ? '#ef4444' : '#64748b');
             ctx.lineWidth = 2; ctx.strokeRect(px1, barY + 52, 24, 24);
             if (i < this.p1TeamIdx) {
@@ -9467,7 +9503,7 @@
             ctx.save();
             if (i < this.p2TeamIdx) ctx.globalAlpha = 0.35;
             ctx.fillStyle = '#090d1c'; ctx.fillRect(px2, barY + 52, 24, 24);
-            if (p2c && SPRITE_BANK[p2c].loaded) { ctx.save(); ctx.translate(px2 + 23, barY + 53); ctx.scale(-1, 1); ctx.drawImage(SPRITE_BANK[p2c].portrait, 0, 0, 22, 22); ctx.restore(); }
+            if (p2c && SPRITE_BANK[p2c].portrait) { ctx.save(); ctx.translate(px2 + 23, barY + 53); ctx.scale(-1, 1); ctx.drawImage(SPRITE_BANK[p2c].portrait, 0, 0, 22, 22); ctx.restore(); }
             ctx.strokeStyle = i === this.p2TeamIdx ? '#ff3e9d' : (i < this.p2TeamIdx ? '#ef4444' : '#64748b');
             ctx.lineWidth = 2; ctx.strokeRect(px2, barY + 52, 24, 24);
             if (i < this.p2TeamIdx) {
