@@ -2235,49 +2235,121 @@
       cloud:  "assets/stages/cloud.webp"
     };
 
+    const IMAGE_CACHE = new Map();
+    const READY_IMAGE_CACHE = new Map();
+
+    function loadImg(src, retries = 3) {
+      if (!src || src.startsWith('__')) return Promise.reject(new Error('placeholder'));
+      const ready = READY_IMAGE_CACHE.get(src);
+      if (ready && ready.complete && ready.naturalWidth > 0) return Promise.resolve(ready);
+      const pending = IMAGE_CACHE.get(src);
+      if (pending) return pending;
+
+      const promise = new Promise((resolve, reject) => {
+        let attempt = 0;
+        const tryLoad = () => {
+          const img = new Image();
+          img.onload = () => {
+            const done = () => {
+              READY_IMAGE_CACHE.set(src, img);
+              resolve(img);
+            };
+            if (typeof img.decode === 'function') {
+              img.decode().then(done).catch(done);
+            } else {
+              done();
+            }
+          };
+          img.onerror = () => {
+            if (attempt < retries) {
+              attempt++;
+              setTimeout(tryLoad, 500 * Math.pow(2, attempt - 1));
+            } else {
+              IMAGE_CACHE.delete(src);
+              reject(new Error(`Failed to load ${src}`));
+            }
+          };
+          img.src = attempt === 0 ? src : `${src}${src.includes('?') ? '&' : '?'}r=${attempt}`;
+        };
+        tryLoad();
+      });
+
+      IMAGE_CACHE.set(src, promise);
+      return promise;
+    }
+
     const STAGE_IMAGES = {};
     Object.keys(EMBEDDED_STAGE_URLS).forEach((sid) => {
       const url = EMBEDDED_STAGE_URLS[sid];
-      if (url && !url.startsWith('__STAGE_')) {
-        const im = new Image();
-        im.onload = () => { STAGE_IMAGES[sid] = im; };
-        im.src = url;
-      }
+      loadImg(url).then((im) => { STAGE_IMAGES[sid] = im; }).catch(() => {});
     });
 
     const EMBEDDED_CUTIN_URLS = {
-      gpt:      "assets/cutins/gpt.webp",
-      gemini:   "assets/cutins/gemini.webp",
-      claude:   "assets/cutins/claude.webp",
-      deepseek: "assets/cutins/deepseek.webp",
-      grok:     "assets/cutins/grok.webp",
-      kimi:     "assets/cutins/kimi.webp",
-      glm:      "assets/cutins/glm.webp",
-      qwen:     "assets/cutins/qwen.webp",
-      doubao:   "assets/cutins/doubao.webp"
+      gpt:      "assets/cutins/gpt.webp?v=2",
+      gemini:   "assets/cutins/gemini.webp?v=2",
+      claude:   "assets/cutins/claude.webp?v=2",
+      deepseek: "assets/cutins/deepseek.webp?v=2",
+      grok:     "assets/cutins/grok.webp?v=2",
+      kimi:     "assets/cutins/kimi.webp?v=2",
+      glm:      "assets/cutins/glm.webp?v=2",
+      qwen:     "assets/cutins/qwen.webp?v=2",
+      doubao:   "assets/cutins/doubao.webp?v=2"
     };
 
     const SUPER_CUTIN_IMAGES = {};
     const VICTORY_IMAGES = {};
     const VICTORY_STAND_IMAGES = {};
-    const _cinematicRequested = new Set();
+    const STAND_IMAGES = VICTORY_STAND_IMAGES;
+
+    function ensureStandImage(cid) {
+      const url = EMBEDDED_STAND_URLS[cid];
+      if (!url || url.startsWith('__')) return Promise.resolve(null);
+      return loadImg(url).then((im) => {
+        STAND_IMAGES[cid] = im;
+        return im;
+      }).catch(() => null);
+    }
 
     function ensureCharCinematicAssets(cid) {
-      if (!cid || _cinematicRequested.has(cid)) return;
-      _cinematicRequested.add(cid);
-      const loadInto = (url, targetMap, key) => {
-        if (!url || url.startsWith('__')) return;
-        const im = new Image();
-        im.decoding = 'async';
-        im.onload = () => { targetMap[key] = im; };
-        im.src = url;
-      };
-      loadInto(EMBEDDED_CUTIN_URLS[cid], SUPER_CUTIN_IMAGES, cid);
-      loadInto(EMBEDDED_VICTORY_URLS[cid], VICTORY_IMAGES, cid);
-      loadInto(EMBEDDED_STAND_URLS[cid], VICTORY_STAND_IMAGES, cid);
-      if (EMBEDDED_FINISHER_URLS[cid] && SPRITE_BANK[cid] && !SPRITE_BANK[cid].finisher) {
-        loadImg(EMBEDDED_FINISHER_URLS[cid]).then((im) => { SPRITE_BANK[cid].finisher = im; }).catch(() => {});
+      if (!cid) return Promise.resolve();
+      const tasks = [];
+      if (EMBEDDED_CUTIN_URLS[cid] && !SUPER_CUTIN_IMAGES[cid]) {
+        tasks.push(loadImg(EMBEDDED_CUTIN_URLS[cid]).then((im) => { SUPER_CUTIN_IMAGES[cid] = im; }).catch(() => {}));
       }
+      if (EMBEDDED_VICTORY_URLS[cid] && !VICTORY_IMAGES[cid]) {
+        tasks.push(loadImg(EMBEDDED_VICTORY_URLS[cid]).then((im) => { VICTORY_IMAGES[cid] = im; }).catch(() => {}));
+      }
+      if (EMBEDDED_STAND_URLS[cid] && !VICTORY_STAND_IMAGES[cid]) {
+        tasks.push(ensureStandImage(cid));
+      }
+      if (EMBEDDED_FINISHER_URLS[cid] && SPRITE_BANK[cid] && !SPRITE_BANK[cid].finisher) {
+        tasks.push(loadImg(EMBEDDED_FINISHER_URLS[cid]).then((im) => { SPRITE_BANK[cid].finisher = im; }).catch(() => {}));
+      }
+      return Promise.all(tasks);
+    }
+
+    let _bgPreloadStarted = false;
+    function scheduleBackgroundPreload(priorityIds = []) {
+      if (_bgPreloadStarted) return;
+      _bgPreloadStarted = true;
+      const ordered = [...new Set([...priorityIds, ...ALL_CHAR_IDS])];
+      const queue = [];
+      // Stage 1: stands first so select-screen switching is instant
+      ordered.forEach((cid) => queue.push(() => ensureStandImage(cid)));
+      // Stage 2: super cutins, astral victory CGs, and finisher frames
+      ordered.forEach((cid) => queue.push(() => ensureCharCinematicAssets(cid)));
+
+      let idx = 0;
+      const CONCURRENCY = 3;
+      const runWorker = async () => {
+        while (idx < queue.length) {
+          const job = queue[idx++];
+          try { await job(); } catch (_) {}
+        }
+      };
+      setTimeout(() => {
+        for (let w = 0; w < CONCURRENCY; w++) runWorker();
+      }, 150);
     }
 
     const STORAGE_KEY = 'ai_fighter_token_era_prefs_v1';
@@ -2295,29 +2367,29 @@
     }
 
     const EMBEDDED_VICTORY_URLS = {
-      gpt:      "assets/victory/gpt.webp",
-      gemini:   "assets/victory/gemini.webp",
-      claude:   "assets/victory/claude.webp",
-      deepseek: "assets/victory/deepseek.webp",
-      grok:     "assets/victory/grok.webp",
-      kimi:     "assets/victory/kimi.webp",
-      glm:      "assets/victory/glm.webp",
-      qwen:     "assets/victory/qwen.webp",
-      doubao:   "assets/victory/doubao.webp"
+      gpt:      "assets/victory/gpt.webp?v=2",
+      gemini:   "assets/victory/gemini.webp?v=2",
+      claude:   "assets/victory/claude.webp?v=2",
+      deepseek: "assets/victory/deepseek.webp?v=2",
+      grok:     "assets/victory/grok.webp?v=2",
+      kimi:     "assets/victory/kimi.webp?v=2",
+      glm:      "assets/victory/glm.webp?v=2",
+      qwen:     "assets/victory/qwen.webp?v=2",
+      doubao:   "assets/victory/doubao.webp?v=2"
     };
 
-    // VICTORY_IMAGES and VICTORY_STAND_IMAGES are lazily preloaded on match start via ensureCharCinematicAssets()
+    // VICTORY_IMAGES and VICTORY_STAND_IMAGES are preloaded via ensureCharCinematicAssets() & scheduleBackgroundPreload()
 
     const EMBEDDED_STAND_URLS = {
-      gpt:      "assets/stands/gpt.webp?v=2",
-      gemini:   "assets/stands/gemini.webp?v=2",
-      claude:   "assets/stands/claude.webp?v=2",
-      deepseek: "assets/stands/deepseek.webp?v=2",
-      grok:     "assets/stands/grok.webp?v=2",
-      kimi:     "assets/stands/kimi.webp?v=2",
-      glm:      "assets/stands/glm.webp?v=2",
-      qwen:     "assets/stands/qwen.webp?v=2",
-      doubao:   "assets/stands/doubao.webp?v=2"
+      gpt:      "assets/stands/gpt.webp?v=3",
+      gemini:   "assets/stands/gemini.webp?v=3",
+      claude:   "assets/stands/claude.webp?v=3",
+      deepseek: "assets/stands/deepseek.webp?v=3",
+      grok:     "assets/stands/grok.webp?v=3",
+      kimi:     "assets/stands/kimi.webp?v=3",
+      glm:      "assets/stands/glm.webp?v=3",
+      qwen:     "assets/stands/qwen.webp?v=3",
+      doubao:   "assets/stands/doubao.webp?v=3"
     };
 
     const EMBEDDED_FINISHER_URLS = {
@@ -2902,15 +2974,7 @@
     const SPRITE_BANK = {};
     ALL_CHAR_IDS.forEach((cid) => { SPRITE_BANK[cid] = { frames: [], portrait: null, loaded: false }; });
 
-    function loadImg(src) {
-      return new Promise((resolve, reject) => {
-        if (!src || src.startsWith('__SPRITE_')) return reject(new Error('placeholder'));
-        const img = new Image();
-        img.onload = () => resolve(img);
-        img.onerror = reject;
-        img.src = src;
-      });
-    }
+    // Use global cached loadImg() with auto-retry declared above
 
     function sliceStripToFrames(img, count = 4) {
       const fw = Math.floor(img.width / count);
@@ -4726,9 +4790,12 @@
 
         this.bindInputs();
         this.initUI();
+        ensureCharCinematicAssets(this.p1Choice);
+        ensureCharCinematicAssets(this.cpuChoice);
         loadEmbeddedSprites(() => {
           this.renderRosterUI();
           this.renderDoubaoPreview();
+          scheduleBackgroundPreload([this.p1Choice, this.cpuChoice, 'doubao']);
         });
       }
 
@@ -5174,10 +5241,32 @@
         const p2 = CHAR_DATA[p2Id];
         const p1Img = document.getElementById('vsP1Stand');
         const p2Img = document.getElementById('vsP2Stand');
-        const p1Url = EMBEDDED_STAND_URLS[this.p1Choice];
-        const p2Url = EMBEDDED_STAND_URLS[p2Id];
-        if (p1Img && p1Url && !p1Url.startsWith('__STAND_')) p1Img.src = p1Url;
-        if (p2Img && p2Url && !p2Url.startsWith('__STAND_')) p2Img.src = p2Url;
+        const applyStandImg = (imgEl, cid) => {
+          if (!imgEl || !cid) return;
+          const url = EMBEDDED_STAND_URLS[cid];
+          if (!url || url.startsWith('__STAND_')) return;
+          imgEl.dataset.targetCid = cid;
+          const cached = STAND_IMAGES[cid] || READY_IMAGE_CACHE.get(url);
+          if (cached && cached.complete && cached.naturalWidth > 0) {
+            imgEl.src = cached.src;
+            imgEl.style.opacity = '1';
+          } else {
+            imgEl.style.opacity = '0.35';
+            ensureStandImage(cid).then((loaded) => {
+              if (imgEl.dataset.targetCid !== cid) return;
+              if (loaded) {
+                imgEl.src = loaded.src;
+                imgEl.style.opacity = '1';
+              } else {
+                imgEl.src = url;
+                imgEl.style.opacity = '1';
+              }
+            });
+          }
+          ensureCharCinematicAssets(cid);
+        };
+        applyStandImg(p1Img, this.p1Choice);
+        applyStandImg(p2Img, p2Id);
         const p1Name = document.getElementById('vsP1Name');
         const p2Name = document.getElementById('vsP2Name');
         const p2Role = document.getElementById('vsP2Role');
@@ -5824,6 +5913,7 @@
       }
 
       triggerSuperCutin(caster, isAstral = false) {
+        ensureCharCinematicAssets(caster.charId);
         const dur = isAstral ? 56 : 36;
         this.superCutin = { caster, timer: dur, maxTimer: dur, isAstral };
         this.superDimAlpha = isAstral ? 0.92 : 0.78;
@@ -9035,11 +9125,13 @@
         const sc = this.superCutin;
         const f = sc.caster;
         const p = 1 - sc.timer / sc.maxTimer;
-        const cutinImg = SUPER_CUTIN_IMAGES[f.charId];
+        const rawCutin = SUPER_CUTIN_IMAGES[f.charId] || READY_IMAGE_CACHE.get(EMBEDDED_CUTIN_URLS[f.charId]);
+        const cutinImg = (rawCutin && rawCutin.complete && rawCutin.naturalWidth > 0) ? rawCutin : null;
 
         // ===== LETHAL ASTRAL FINISH (全屏完整非像素艺术奥义图 + 移动端21:9无缝铺满) =====
         if (sc.isAstral) {
-          const vImg = VICTORY_IMAGES[f.charId];
+          const rawV = VICTORY_IMAGES[f.charId] || READY_IMAGE_CACHE.get(EMBEDDED_VICTORY_URLS[f.charId]);
+          const vImg = (rawV && rawV.complete && rawV.naturalWidth > 0) ? rawV : null;
           const isMobile = document.body.classList.contains('is-mobile');
           ctx.save();
           // Desktop: keep exact 16:9 centered crop & 0.92 stage blend; Mobile: solid 1.0 peak alpha synced with full-screen 21:9 wings
@@ -9515,7 +9607,8 @@
 
       drawRoundVictoryPanel(ctx, winner) {
         ctx.save();
-        const standImg = VICTORY_STAND_IMAGES[winner.charId];
+        const rawStand = VICTORY_STAND_IMAGES[winner.charId] || READY_IMAGE_CACHE.get(EMBEDDED_STAND_URLS[winner.charId]);
+        const standImg = (rawStand && rawStand.complete && rawStand.naturalWidth > 0) ? rawStand : null;
 
         // Layer 1 (Back): Keep live stage visible beneath sleek atmospheric vignette
         const vig = ctx.createRadialGradient(260, 260, 40, STAGE_W * 0.5, STAGE_H * 0.5, STAGE_W * 0.72);
